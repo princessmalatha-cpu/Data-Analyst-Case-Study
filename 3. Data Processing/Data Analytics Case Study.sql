@@ -272,6 +272,18 @@ ORDER BY fiscal_year, fiscal_period, category;
 
 -- COMMAND ----------
 
+-- DBTITLE 1,Category totals per fiscal year
+-- Total net sales for each category per fiscal year (sum across fiscal periods)
+SELECT
+    category,
+    fiscal_year,
+    ROUND(SUM(net_sales), 2) AS total_net_sales
+FROM q1_net_sales
+GROUP BY category, fiscal_year
+ORDER BY fiscal_year, total_net_sales DESC;
+
+-- COMMAND ----------
+
 -- MAGIC %md
 -- MAGIC ## Question 2: Wellness Club members and annual spend 
 
@@ -315,13 +327,16 @@ AND customer_key IS NOT NULL;
 
 -- COMMAND ----------
 
---How many members per tier?
+-- DBTITLE 1,Members by tier with total
+--How many members per tier, including the combined total?
 
-SELECT tier, COUNT(DISTINCT customer_key) AS num_members
-FROM dim_customer
+SELECT
+    COALESCE(tier, 'Total') AS tier,
+    COUNT(DISTINCT customer_key) AS num_members
+FROM data_analytics_catalog.data_analytics_schema.dim_customer
 WHERE is_current_tier = true
-GROUP BY tier
-ORDER BY num_members DESC;
+GROUP BY GROUPING SETS ((tier), ())
+ORDER BY CASE WHEN tier = 'Total' THEN 1 ELSE 0 END, num_members DESC;
 
 -- COMMAND ----------
 
@@ -359,6 +374,26 @@ GROUP BY d.fiscal_year;
  SELECT *
 FROM q2_annual_member_spend
 ORDER BY fiscal_year;
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Average spend across all current members
+-- Average annual spend across ALL current members (6,240), including non-purchasers.
+WITH current_members AS (
+    SELECT COUNT(DISTINCT customer_key) AS all_current_members
+    FROM data_analytics_catalog.data_analytics_schema.dim_customer
+    WHERE is_current_tier = true
+)
+SELECT
+    s.fiscal_year,
+    s.purchasing_members,
+    c.all_current_members,
+    s.total_member_spend,
+    ROUND(s.total_member_spend / c.all_current_members, 2) AS avg_spend_per_all_current_members,
+    ROUND(s.purchasing_members * 100.0 / c.all_current_members, 1) AS pct_of_members_purchasing
+FROM q2_annual_member_spend s
+CROSS JOIN current_members c
+ORDER BY s.fiscal_year;
 
 -- COMMAND ----------
 
@@ -565,6 +600,85 @@ FROM q3_price_volume_growth
 ORDER BY sales_month, category, store_name;
 
 --Revenue = Quantity \times Average\ Price
+
+-- COMMAND ----------
+
+-- DBTITLE 1,18-month net sales growth by category and store
+-- Compare the first and last of the 18 historical months (Feb 2025 vs Jul 2026).
+-- Change = price effect + volume effect + interaction effect.
+WITH endpoints AS (
+    SELECT *
+    FROM q3_monthly_sales
+    WHERE sales_month IN (
+        (SELECT MIN(sales_month) FROM q3_monthly_sales),
+        (SELECT MAX(sales_month) FROM q3_monthly_sales)
+    )
+),
+pivoted AS (
+    SELECT
+        category,
+        store_name,
+        MAX(CASE WHEN sales_month = (SELECT MIN(sales_month) FROM q3_monthly_sales)
+                 THEN total_quantity END) AS start_quantity,
+        MAX(CASE WHEN sales_month = (SELECT MAX(sales_month) FROM q3_monthly_sales)
+                 THEN total_quantity END) AS end_quantity,
+        MAX(CASE WHEN sales_month = (SELECT MIN(sales_month) FROM q3_monthly_sales)
+                 THEN net_sales END) AS start_sales,
+        MAX(CASE WHEN sales_month = (SELECT MAX(sales_month) FROM q3_monthly_sales)
+                 THEN net_sales END) AS end_sales,
+        MAX(CASE WHEN sales_month = (SELECT MIN(sales_month) FROM q3_monthly_sales)
+                 THEN average_net_price END) AS start_price,
+        MAX(CASE WHEN sales_month = (SELECT MAX(sales_month) FROM q3_monthly_sales)
+                 THEN average_net_price END) AS end_price
+    FROM endpoints
+    GROUP BY category, store_name
+),
+decomposed AS (
+    SELECT
+        *,
+        end_quantity - start_quantity AS quantity_change,
+        end_sales - start_sales AS sales_change,
+        (end_price - start_price) * start_quantity AS price_effect,
+        (end_quantity - start_quantity) * start_price AS volume_effect,
+        (end_price - start_price) * (end_quantity - start_quantity) AS interaction_effect
+    FROM pivoted
+)
+SELECT
+    category,
+    store_name,
+    ROUND(start_sales, 2) AS feb_2025_net_sales,
+    ROUND(end_sales, 2) AS jul_2026_net_sales,
+    ROUND(sales_change, 2) AS net_sales_change,
+    ROUND(sales_change * 100.0 / NULLIF(start_sales, 0), 2) AS net_sales_growth_pct,
+    ROUND(quantity_change, 2) AS quantity_change,
+    ROUND(start_quantity * 100.0 * (end_price - start_price) / NULLIF(start_sales, 0), 2) AS price_growth_pct,
+    ROUND(end_quantity * 100.0 / NULLIF(start_quantity, 0) - 100.0, 2) AS volume_growth_pct,
+    ROUND(price_effect, 2) AS price_effect,
+    ROUND(volume_effect, 2) AS volume_effect,
+    ROUND(interaction_effect, 2) AS interaction_effect,
+    CASE
+        WHEN ABS(price_effect) > ABS(volume_effect)
+         AND ABS(price_effect) > ABS(interaction_effect) THEN 'Price'
+        WHEN ABS(volume_effect) > ABS(price_effect)
+         AND ABS(volume_effect) > ABS(interaction_effect) THEN 'Volume'
+        WHEN ABS(interaction_effect) > ABS(price_effect)
+         AND ABS(interaction_effect) > ABS(volume_effect) THEN 'Interaction'
+        ELSE 'No dominant effect'
+    END AS largest_absolute_effect
+FROM decomposed
+ORDER BY net_sales_change DESC;
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Cell 52 findings and caveat
+-- MAGIC %md
+-- MAGIC ### Cell 52 — findings
+-- MAGIC
+-- MAGIC The cell compares **February 2025 with July 2026** across 240 category–store combinations. Net sales fall from **R10,916,662 to R412,343**, a decline of **R9,616,900 (−88%)**. Of 240 combinations, **204 decline and none grow**; the remainder are flat/no sales at both endpoints.
+-- MAGIC
+-- MAGIC The decomposition attributes **−R9,632,059 to volume**, **+R377,517 to price**, and **−R360,588 to interaction**, reconciling exactly to the total change. Volume is therefore the largest contributor in the output. Beauty has the largest category decline (**−R2.67M**), followed by Dispensary (**−R2.43M**) and Front shop (**−R2.17M**).
+-- MAGIC
+-- MAGIC **Critical caveat:** this decline is an artifact of a truncated extract month. Sales data ends on **1 July 2026**, so July has only **one sale day** versus 28 in February. Monthly totals before July were stable-to-growing—from **R11.66M in January 2025 to R12.40M in June 2026**, peaking at **R14.81M in April 2026**. The apparent volume collapse therefore reflects missing days, not actual lost demand, and one-day average prices are not comparable with full-month averages. 
 
 -- COMMAND ----------
 
@@ -1786,4 +1900,141 @@ WHERE dispensing_fee > 0;
 
 -- COMMAND ----------
 
- 
+-- DBTITLE 1,Q3 addendum: 18-month growth sources
+-- MAGIC %md
+-- MAGIC ### Q3 addendum: where did 18-month net sales growth come from — category, store, price vs volume
+-- MAGIC
+-- MAGIC Complete months only: **January 2025 – June 2026** (18 months). July 2026 is excluded — it is a truncated extract month with one sale day (see the cell-52 caveat above).
+-- MAGIC
+-- MAGIC Method: compare the **first 6 months (Jan–Jun 2025)** with the **last 6 (Jan–Jun 2026)** so single-month noise and the mid-window April 2026 peak do not drive the answer. For each slice, net sales = quantity × average net price, so the change decomposes exactly into:
+-- MAGIC
+-- MAGIC - **volume effect** = Δquantity × base price
+-- MAGIC - **price effect** = Δprice × base quantity  
+-- MAGIC - **interaction** = Δprice × Δquantity
+
+-- COMMAND ----------
+
+-- DBTITLE 1,18-month monthly net sales trend
+-- 18-month trajectory: monthly net sales, quantity and average net price (complete months only)
+SELECT
+    DATE_TRUNC('MONTH', f.date_key) AS sales_month,
+    ROUND(SUM(f.net_amount), 2) AS net_sales,
+    SUM(f.quantity) AS quantity,
+    ROUND(SUM(f.net_amount) / NULLIF(SUM(f.quantity), 0), 2) AS avg_net_price
+FROM data_analytics_catalog.data_analytics_schema.fact_sales_line f
+WHERE f.date_key >= DATE '2025-01-01'
+  AND f.date_key <  DATE '2026-07-01'  -- exclude truncated July 2026 (one sale day)
+GROUP BY DATE_TRUNC('MONTH', f.date_key)
+ORDER BY sales_month;
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Growth decomposition by category
+-- Where has growth come from, BY CATEGORY: first 6 months (Jan-Jun 2025) vs last 6 (Jan-Jun 2026),
+-- decomposed into price / volume / interaction effects. Total row included.
+WITH monthly AS (
+    SELECT
+        p.category,
+        DATE_TRUNC('MONTH', f.date_key) AS sales_month,
+        SUM(f.quantity) AS total_quantity,
+        SUM(f.net_amount) AS net_sales
+    FROM data_analytics_catalog.data_analytics_schema.fact_sales_line f
+    JOIN data_analytics_catalog.data_analytics_schema.dim_product p
+        ON f.product_key = p.product_key
+    WHERE f.date_key >= DATE '2025-01-01'
+      AND f.date_key <  DATE '2026-07-01'
+    GROUP BY p.category, DATE_TRUNC('MONTH', f.date_key)
+),
+agg AS (
+    SELECT
+        COALESCE(category, 'Total') AS category,
+        SUM(CASE WHEN sales_month <  DATE '2025-07-01' THEN net_sales END) AS base_sales,
+        SUM(CASE WHEN sales_month <  DATE '2025-07-01' THEN total_quantity END) AS base_qty,
+        SUM(CASE WHEN sales_month >= DATE '2026-01-01' THEN net_sales END) AS recent_sales,
+        SUM(CASE WHEN sales_month >= DATE '2026-01-01' THEN total_quantity END) AS recent_qty
+    FROM monthly
+    GROUP BY GROUPING SETS ((category), ())
+),
+priced AS (
+    SELECT *,
+        base_sales   / NULLIF(base_qty, 0)   AS p0,
+        recent_sales / NULLIF(recent_qty, 0) AS p1
+    FROM agg
+)
+SELECT
+    category,
+    ROUND(base_sales, 2)   AS base_sales_jan_jun_2025,
+    ROUND(recent_sales, 2) AS recent_sales_jan_jun_2026,
+    ROUND(recent_sales - base_sales, 2) AS net_sales_change,
+    ROUND((recent_sales - base_sales) * 100.0 / NULLIF(base_sales, 0), 2) AS growth_pct,
+    ROUND(p0, 2) AS base_avg_price,
+    ROUND(p1, 2) AS recent_avg_price,
+    ROUND((p1 - p0) * 100.0 / NULLIF(p0, 0), 2) AS price_change_pct,
+    (recent_qty - base_qty) AS qty_change,
+    ROUND((recent_qty - base_qty) * 100.0 / NULLIF(base_qty, 0), 2) AS qty_change_pct,
+    ROUND((p1 - p0) * base_qty, 2) AS price_effect,
+    ROUND((recent_qty - base_qty) * p0, 2) AS volume_effect,
+    ROUND((p1 - p0) * (recent_qty - base_qty), 2) AS interaction_effect,
+    CASE
+        WHEN ABS((p1 - p0) * base_qty) > ABS((recent_qty - base_qty) * p0) THEN 'Price-led'
+        WHEN ABS((p1 - p0) * base_qty) < ABS((recent_qty - base_qty) * p0) THEN 'Volume-led'
+        ELSE 'Equal'
+    END AS growth_driver
+FROM priced
+ORDER BY CASE WHEN category = 'Total' THEN 1 ELSE 0 END, net_sales_change DESC;
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Growth decomposition by store
+-- Where has growth come from, BY STORE: first 6 months (Jan-Jun 2025) vs last 6 (Jan-Jun 2026),
+-- decomposed into price / volume / interaction effects. Total row included.
+WITH monthly AS (
+    SELECT
+        s.store_name,
+        DATE_TRUNC('MONTH', f.date_key) AS sales_month,
+        SUM(f.quantity) AS total_quantity,
+        SUM(f.net_amount) AS net_sales
+    FROM data_analytics_catalog.data_analytics_schema.fact_sales_line f
+    JOIN data_analytics_catalog.data_analytics_schema.dim_store s
+        ON f.store_key = s.store_key
+    WHERE f.date_key >= DATE '2025-01-01'
+      AND f.date_key <  DATE '2026-07-01'
+    GROUP BY s.store_name, DATE_TRUNC('MONTH', f.date_key)
+),
+agg AS (
+    SELECT
+        COALESCE(store_name, 'Total') AS store_name,
+        SUM(CASE WHEN sales_month <  DATE '2025-07-01' THEN net_sales END) AS base_sales,
+        SUM(CASE WHEN sales_month <  DATE '2025-07-01' THEN total_quantity END) AS base_qty,
+        SUM(CASE WHEN sales_month >= DATE '2026-01-01' THEN net_sales END) AS recent_sales,
+        SUM(CASE WHEN sales_month >= DATE '2026-01-01' THEN total_quantity END) AS recent_qty
+    FROM monthly
+    GROUP BY GROUPING SETS ((store_name), ())
+),
+priced AS (
+    SELECT *,
+        base_sales   / NULLIF(base_qty, 0)   AS p0,
+        recent_sales / NULLIF(recent_qty, 0) AS p1
+    FROM agg
+)
+SELECT
+    store_name,
+    ROUND(base_sales, 2)   AS base_sales_jan_jun_2025,
+    ROUND(recent_sales, 2) AS recent_sales_jan_jun_2026,
+    ROUND(recent_sales - base_sales, 2) AS net_sales_change,
+    ROUND((recent_sales - base_sales) * 100.0 / NULLIF(base_sales, 0), 2) AS growth_pct,
+    ROUND(p0, 2) AS base_avg_price,
+    ROUND(p1, 2) AS recent_avg_price,
+    ROUND((p1 - p0) * 100.0 / NULLIF(p0, 0), 2) AS price_change_pct,
+    (recent_qty - base_qty) AS qty_change,
+    ROUND((recent_qty - base_qty) * 100.0 / NULLIF(base_qty, 0), 2) AS qty_change_pct,
+    ROUND((p1 - p0) * base_qty, 2) AS price_effect,
+    ROUND((recent_qty - base_qty) * p0, 2) AS volume_effect,
+    ROUND((p1 - p0) * (recent_qty - base_qty), 2) AS interaction_effect,
+    CASE
+        WHEN ABS((p1 - p0) * base_qty) > ABS((recent_qty - base_qty) * p0) THEN 'Price-led'
+        WHEN ABS((p1 - p0) * base_qty) < ABS((recent_qty - base_qty) * p0) THEN 'Volume-led'
+        ELSE 'Equal'
+    END AS growth_driver
+FROM priced
+ORDER BY CASE WHEN store_name = 'Total' THEN 1 ELSE 0 END, net_sales_change DESC;
